@@ -1,6 +1,6 @@
 // [[Rcpp::depends(RcppArmadillo)]]
-#include <RcppArmadillo.h>                                      // Include Rcpp bridge and Armadillo linear algebra types (mat, rowvec).
-using namespace arma;                                           // Bring Armadillo matrix/vector types into scope.
+#include <RcppArmadillo.h>
+#include <cmath>
 
 // ============================================================================
 // Helper 18: apply_causal_mask()
@@ -14,14 +14,19 @@ using namespace arma;                                           // Bring Armadil
 //   K.n_rows.
 // Follow-up terms: Padding masks, FlashAttention block masking.
 // ============================================================================
-mat apply_causal_mask(mat scores) {
-  int T = scores.n_rows;                                        // Sequence length (attention score matrix is T x T).
-  for (int i = 0; i < T; ++i) {                                 // Query position i (0-based indexing in C++).
-    for (int j = i + 1; j < T; ++j) {                             // Key positions j strictly after i (future tokens).
-      scores(i, j) = -datum::inf;                               // Set future scores to -inf so softmax assigns 0 weight.
+arma::mat apply_causal_mask(arma::mat scores) {
+  // Sequence length (attention score matrix is T x T).
+  int T = scores.n_rows;
+  // Query position i (0-based indexing in C++).
+  for (int i = 0; i < T; ++i) {
+    // Key positions j strictly after i (future tokens).
+    for (int j = i + 1; j < T; ++j) {
+      // Mask future token score so exp(-inf) becomes 0 in softmax.
+      scores(i, j) = -arma::datum::inf;
     }
   }
-  return scores;                                                // Return masked score matrix.
+  // Return masked score matrix.
+  return scores;
 }
 
 // ============================================================================
@@ -36,15 +41,22 @@ mat apply_causal_mask(mat scores) {
 //   in tests.
 // Follow-up terms: BLAS/LAPACK, SIMD vectorization, online softmax.
 // ============================================================================
-mat softmax_rows_arma(const mat& scores) {
-  int T = scores.n_rows;                                        // Number of rows (tokens).
-  mat probs(T, scores.n_cols, fill::zeros);                     // Pre-allocate output probability matrix.
-  for (int i = 0; i < T; ++i) {                                 // Normalize each row independently.
-    double m = scores.row(i).max();                             // Row max (log-sum-exp stability guard).
-    rowvec ex = exp(scores.row(i) - m);                         // Shift by row max and exponentiate (-inf -> 0).
-    probs.row(i) = ex / accu(ex);                               // Divide by row sum (accu) so probabilities sum to 1.
+arma::mat softmax_rows_arma(const arma::mat& scores) {
+  // Number of rows (tokens).
+  int T = scores.n_rows;
+  // Pre-allocate output probability matrix.
+  arma::mat probs(T, scores.n_cols, arma::fill::zeros);
+  // Normalize each row independently.
+  for (int i = 0; i < T; ++i) {
+    // Row max (log-sum-exp stability guard).
+    double m = scores.row(i).max();
+    // Shift by row max and exponentiate (-inf -> 0).
+    arma::rowvec ex = arma::exp(scores.row(i) - m);
+    // Divide by row sum (accu) so probabilities sum to 1.
+    probs.row(i) = ex / arma::accu(ex);
   }
-  return probs;                                                 // Return row-normalized probability matrix.
+  // Return row-normalized probability matrix.
+  return probs;
 }
 
 // ============================================================================
@@ -66,15 +78,22 @@ mat softmax_rows_arma(const mat& scores) {
 // ============================================================================
 // [[Rcpp::export]]
 Rcpp::List causal_attention_forward_with_weights(
-    const mat& Q, const mat& K, const mat& V) {
-  double dk = static_cast<double>(Q.n_cols);                    // Key/head dimension d_k used to scale dot-product variance.
-  mat scores = (Q * K.t()) / std::sqrt(dk);                     // Scaled similarity scores (T x T) to prevent softmax saturation.
-  mat masked = apply_causal_mask(scores);                       // Apply causal mask so tokens cannot attend to the future.
-  mat weights = softmax_rows_arma(masked);                      // Convert masked scores into row-wise attention weights.
-  mat context = weights * V;                                    // Aggregate Value vectors weighted by attention probabilities.
-
-  return Rcpp::List::create(                                    // Return named R list for downstream inspection and testing.
-    Rcpp::_["context"] = context,                               // Contextualized hidden states (T x d_v).
-    Rcpp::_["weights"] = weights                                // Attention weight matrix (T x T; upper triangle 0, rows sum to 1).
+    const arma::mat& Q, const arma::mat& K, const arma::mat& V
+) {
+  // Key/head dimension d_k used to scale dot-product variance.
+  double dk = static_cast<double>(Q.n_cols);
+  // Scaled similarity scores (T x T) to prevent softmax saturation.
+  arma::mat scores = (Q * K.t()) / std::sqrt(dk);
+  // Apply causal mask so tokens cannot attend to the future.
+  arma::mat masked = apply_causal_mask(scores);
+  // Convert masked scores into row-wise attention weights.
+  arma::mat weights = softmax_rows_arma(masked);
+  // Aggregate Value vectors weighted by attention probabilities.
+  arma::mat context = weights * V;
+  
+  // Return named R list with contextualized states (T x d_v) and causal weights (T x T).
+  return Rcpp::List::create(
+    Rcpp::_["context"] = context,
+    Rcpp::_["weights"] = weights
   );
 }

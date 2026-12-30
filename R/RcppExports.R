@@ -2,6 +2,6 @@
 # Generator token: 10BE3573-1514-4C36-9D1C-5A225CD40393
 
 causal_attention_forward_with_weights <- function(Q, K, V) {
-    .Call('_tinytx_causal_attention_forward_with_weights', PACKAGE = 'tinytx', Q, K, V)
+    .Call(`_tinytx_causal_attention_forward_with_weights`, Q, K, V)
 }
 

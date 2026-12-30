@@ -12,14 +12,14 @@ Rcpp::Rostream<false>& Rcpp::Rcerr = Rcpp::Rcpp_cerr_get();
 #endif
 
 // causal_attention_forward_with_weights
-Rcpp::List causal_attention_forward_with_weights(const mat& Q, const mat& K, const mat& V);
+Rcpp::List causal_attention_forward_with_weights(const arma::mat& Q, const arma::mat& K, const arma::mat& V);
 RcppExport SEXP _tinytx_causal_attention_forward_with_weights(SEXP QSEXP, SEXP KSEXP, SEXP VSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< const mat& >::type Q(QSEXP);
-    Rcpp::traits::input_parameter< const mat& >::type K(KSEXP);
-    Rcpp::traits::input_parameter< const mat& >::type V(VSEXP);
+    Rcpp::traits::input_parameter< const arma::mat& >::type Q(QSEXP);
+    Rcpp::traits::input_parameter< const arma::mat& >::type K(KSEXP);
+    Rcpp::traits::input_parameter< const arma::mat& >::type V(VSEXP);
     rcpp_result_gen = Rcpp::wrap(causal_attention_forward_with_weights(Q, K, V));
     return rcpp_result_gen;
 END_RCPP
