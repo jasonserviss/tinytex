@@ -1,0 +1,170 @@
+---
+title: "Anatomy of tinytx: A Hybrid R and RcppArmadillo Walkthrough of Language Modeling"
+author: "Jason Serviss"
+date: "`r Sys.Date()`"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+    toc_depth: 3
+vignette: >
+  %\VignetteIndexEntry{Anatomy of tinytx: A Hybrid R and RcppArmadillo Walkthrough of Language Modeling}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>",
+  fig.width = 7,
+  fig.height = 4.2
+)
+```
+
+## 1. Package Overview and Purpose
+
+`tinytx` is a pedagogical R package designed to demystify how modern autoregressive Large Language Models (LLMs) work from the ground up by pairing high-level R orchestration with compiled C++ numerical kernels via `RcppArmadillo`. Rather than treating transformer inference or optimization as an opaque external API call, the package isolates the core mathematical primitives—deterministic character tokenization, shifted next-token supervision, numerically stabilized softmax, fused cross-entropy gradients, scatter-add parameter accumulation, stochastic gradient descent (SGD), Gaussian Error Linear Unit (GELU) feed-forward blocks, residual connections, and causal self-attention—into an inspectable, auditable codebase.
+
+Two architectural commitments shape `tinytx`:
+
+1. **Single-file R readability (`R/mini_llm.R`)**: All R-side orchestration and internal helper functions live in one file (`R/mini_llm.R`). The primary user-facing entry point, `mini_llm()`, is exported (`@export`), while the twenty internal helper functions carry `@noRd` roxygen2 documentation blocks so their mathematical roles, failure modes, and line-by-line logic stay visible in source without cluttering the public manual index.
+2. **Explicit R/C++ boundary (`src/attention_helpers.cpp`)**: Heavy dense matrix operations for causal self-attention—specifically scaled dot-product similarity, upper-triangular causal masking, row-wise log-sum-exp softmax, and value aggregation—are executed in C++ using `arma::mat` and exposed to R via `Rcpp::compileAttributes()` and `useDynLib(tinytx, .registration = TRUE)`.
+
+From a biomedical and computational perspective, this separation mirrors a familiar scientific workflow: expressing domain logic, schema validation, and experiment telemetry in R, while delegating inner-loop linear algebra to compiled code where memory layout and numerical stability matter most.
+
+## 2. Primer: How Language Models Work (and How They Map to `tinytx`)
+
+At its core, an autoregressive language model estimates the probability distribution over a sequence of discrete symbols (tokens) $x_1, x_2, \dots, x_T$ by factoring the joint probability via the chain rule of probability:
+
+$$P(x_1, x_2, \dots, x_T) = \prod_{t=1}^{T} P(x_t \mid x_{<t})$$
+
+where $x_{<t} = (x_1, \dots, x_{t-1})$ denotes the causal history strictly preceding position $t$. Every component in `tinytx` exists to implement one link in this chain:
+
+- **Vocabulary and Tokenization**: A finite alphabet $\mathcal{V}$ of size $V = |\mathcal{V}|$ maps raw characters to integer indices in $\{1, \dots, V\}$ (in R) or $\{0, \dots, V-1\}$ (in C++). Bidirectional lookup maps (`stoi` and `itos`) guarantee lossless round-tripping.
+- **Supervision via Shifting**: Given an encoded sequence $\mathbf{id} = (id_1, \dots, id_T)$, self-supervised next-token prediction creates $T-1$ input-target pairs $(x_i, y_i) = (id_i, id_{i+1})$.
+- **Logits, Probabilities, and Loss**: A model produces unnormalized scores (logits) $\mathbf{z} \in \mathbb{R}^V$. Applying softmax converts $\mathbf{z}$ into a probability distribution $\mathbf{p} \in \Delta^{V-1}$ (the probability simplex, where $p_v \ge 0$ and $\sum_{v=1}^V p_v = 1$). Training minimizes the negative log-likelihood (cross-entropy loss) $\mathcal{L} = -\log p_{y}$.
+- **Two Complementary Model Regimes in `tinytx`**:
+  - **Character Bigram Baseline (trainable in R)**: A first-order Markov approximation $P(x_{t+1} \mid x_t)$ parameterized by a single matrix $\mathbf{W} \in \mathbb{R}^{V \times V}$. It trains end-to-end with mini-batch-free full-corpus SGD and supports autoregressive sampling with temperature scaling.
+  - **1-Block Mini-GPT Forward Pass (hybrid R + `RcppArmadillo`)**: Adds learned token embeddings $\mathbf{E}_{\text{tok}} \in \mathbb{R}^{V \times d_{\text{model}}}$, learned positional embeddings $\mathbf{E}_{\text{pos}} \in \mathbb{R}^{T_{\max} \times d_{\text{model}}}$, a C++-accelerated causal self-attention sublayer with a residual skip connection, a two-layer GELU feed-forward network (MLP) with a second residual skip connection, and an unembedding head $\mathbf{W}_{\text{head}} \in \mathbb{R}^{d_{\text{model}} \times V}$.
+
+| Concept | Mathematical Object | Role in `tinytx` | Primary Location |
+| :--- | :--- | :--- | :--- |
+| Vocabulary & IDs | $\mathcal{V}$, $V$, $\text{stoi}/\text{itos}$ | Deterministic text $\leftrightarrow$ integer mapping | `R/mini_llm.R` |
+| Bigram table | $\mathbf{W} \in \mathbb{R}^{V \times V}$ | First-order next-token logits & SGD updates | `R/mini_llm.R` |
+| Embeddings | $\mathbf{H} \in \mathbb{R}^{T \times d_{\text{model}}}$ | Content + position representation | `R/mini_llm.R` |
+| Causal attention | $\text{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}} + \mathbf{M}\right)\mathbf{V}$ | Context routing with future-token masking | `src/attention_helpers.cpp` |
+| MLP block | $\text{GELU}(\mathbf{H}\mathbf{W}_1 + \mathbf{b}_1)\mathbf{W}_2 + \mathbf{b}_2$ | Per-position non-linear feature mixing | `R/mini_llm.R` |
+
+## 3. Detailed Walkthrough of the Helpers
+
+Below, each internal helper is grouped by its conceptual stage in the pipeline, with its mathematical role, numerical caveats, and connection to `mini_llm()`.
+
+### 3.1 Tokenization and Supervision Helpers
+
+- **`build_vocab(text)`**: Extracts `sort(unique(...))` over the character vector of `text` to define $\mathcal{V}$, $V = |\mathcal{V}|$, `stoi`, and `itos`. Deterministic sorting ensures that integer IDs do not permute across runs, which is essential for reproducible parameter indexing and testing.
+- **`encode_text(text, vocab)` & `decode_ids(ids, vocab)`**: Implement the forward map $\text{enc}: \Sigma^* \to \{1,\dots,V\}^T$ and inverse map $\text{dec}: \{1,\dots,V\}^T \to \Sigma^*$. Stripping names with `unname()` keeps vectors lightweight during matrix subscripting. A key watch-out is out-of-vocabulary (OOV) handling: unseen characters produce `NA` in `stoi`, and `decode_ids()` converts `NA` to `"NA"` inside `paste0()` if left unvalidated.
+- **`make_bigram_pairs(ids)`**: Constructs shifted supervision pairs `x = ids[-n]` and `y = ids[-1]`, operationalizing teacher-forced next-token prediction without external labels.
+
+### 3.2 Probability, Loss, and Gradient Helpers
+
+- **`softmax_rows(M)`**: Maps each row $\mathbf{z}_i \in \mathbb{R}^C$ of matrix $\mathbf{M}$ to probabilities using the max-subtraction (log-sum-exp stabilization) identity:
+  $$p_{i,j} = \frac{\exp(z_{i,j} - m_i)}{\sum_{k=1}^{C} \exp(z_{i,k} - m_i)}, \qquad m_i = \max_k z_{i,k}$$
+  Subtracting $m_i$ prevents `exp()` overflow to `Inf` and subsequent `NaN` division. (Edge case: an all-`-\infty` row yields `m_i = -Inf` and `NaN` after subtraction.)
+- **`cross_entropy_loss(probs, targets, eps = 1e-12)`**: Computes mean negative log-likelihood:
+  $$\mathcal{L} = -\frac{1}{N} \sum_{i=1}^{N} \log\left(p_{i, y_i} + \varepsilon\right)$$
+  The floor $\varepsilon$ prevents $-\infty$ when an untrained model assigns near-zero probability to the true next character.
+- **`softmax_ce_grad(probs, targets)`**: Evaluates the fused gradient of cross-entropy-after-softmax with respect to the pre-softmax logits $\mathbf{Z}$:
+  $$\frac{\partial \mathcal{L}}{\partial \mathbf{Z}} = \frac{1}{N}\left(\mathbf{P} - \mathbf{Y}_{\text{onehot}}\right)$$
+  Fusing the derivative avoids constructing a third-order Jacobian tensor while preserving exact mean-reduction scaling.
+- **`accumulate_row_grads(vocab_size, x_ids, dlogits)`**: Performs sparse scatter-addition into a $V \times V$ gradient matrix $\nabla_{\mathbf{W}}\mathcal{L}$:
+  $$\nabla_{\mathbf{W}}\mathcal{L} \leftarrow \sum_{i=1}^{N} \mathbf{e}_{x_i} \left(\frac{\partial \mathcal{L}}{\partial \mathbf{z}_i}\right)^\top$$
+  Readable as a pedagogical `for` loop in R, though `rowsum()` or sparse accumulation is preferable for larger vocabularies.
+- **`sgd_step(param, grad, lr)`**: Applies a pure stochastic gradient descent update $\theta \leftarrow \theta - \eta \nabla_\theta \mathcal{L}$, where $\eta$ is the learning rate (`lr`). Keeping it pure makes unit testing and state inspection straightforward.
+
+### 3.3 Bigram Training and Decoding Helpers
+
+- **`init_bigram_weights(vocab_size, scale = 0.1)`**: Initializes $\mathbf{W} \sim \mathcal{N}(0, \sigma^2)^{V \times V}$ to break symmetry across rows.
+- **`bigram_step(W, pairs, lr)`**: Encapsulates one full optimization iteration—row gathering `W[pairs$x, , drop = FALSE]`, `softmax_rows()`, `cross_entropy_loss()`, `softmax_ce_grad()`, `accumulate_row_grads()`, and `sgd_step()`.
+- **`fit_bigram(pairs, vocab_size, steps, lr)`**: Folds `bigram_step()` across `seq_len(steps)` via `Reduce()`, returning the trained matrix `W` and the trajectory `losses`. Appending inside `Reduce()` is convenient for short pedagogical runs but quadratic in `steps` for very long schedules.
+- **`sample_next_id(probs_row, temperature = 1.0)`**: Applies temperature scaling $\tilde{\mathbf{z}} = \log(\max(\mathbf{p}, 10^{-12})) / \tau$, re-normalizes via `softmax_rows()`, and draws one token ID with `sample.int(..., prob = p)`. Values $\tau < 1$ sharpen the distribution; $\tau > 1$ flattens it.
+- **`generate_bigram_text(W, vocab, start_char, gen_len, temperature)`**: Autoregressively rolls out `gen_len` tokens using `Reduce()`, conditioning each step on the most recently emitted ID and falling back to index `1L` if `start_char` is absent from `vocab$stoi`.
+
+### 3.4 Transformer Block and Output Wrangling Helpers
+
+- **`make_pos_embeddings(seq_len, d_model, scale = 0.02)`**: Generates learned positional vectors $\mathbf{E}_{\text{pos}} \in \mathbb{R}^{T_{\max} \times d_{\text{model}}}$ so order-agnostic dot products retain sequence position (at the cost of no extrapolation beyond `seq_len`).
+- **`gelu_approx(M)`**: Computes the `tanh`-based Gaussian Error Linear Unit approximation:
+  $$\operatorname{GELU}(x) \approx \frac{1}{2}x\left(1 + \tanh\!\left(\sqrt{\frac{2}{\pi}}\left(x + 0.044715 x^3\right)\right)\right)$$
+- **`mlp_block(H, W1, b1, W2, b2)`**: Implements a two-layer position-wise feed-forward network:
+  $$\operatorname{FFN}(\mathbf{H}) = \operatorname{GELU}(\mathbf{H}\mathbf{W}_1 + \mathbf{1}\mathbf{b}_1^\top)\mathbf{W}_2 + \mathbf{1}\mathbf{b}_2^\top$$
+  using `sweep(..., 2, b, "+")` to broadcast bias vectors across rows.
+- **`init_gpt_params(vocab_size, seq_len, d_model, d_ff)`**: Allocates the parameter bundle for a 1-block Mini-GPT (`tok_emb`, `pos_emb`, `Wq`, `Wk`, `Wv`, `W1`, `b1`, `W2`, `b2`, `W_head`) without weight tying.
+- **`gpt_forward_probs(ids, params)`**: Builds $\mathbf{H} = \mathbf{E}_{\text{tok}}[\text{ids},] + \mathbf{E}_{\text{pos}}[1:T,]$, computes projections $\mathbf{Q} = \mathbf{H}\mathbf{W}_Q$, $\mathbf{K} = \mathbf{H}\mathbf{W}_K$, $\mathbf{V} = \mathbf{H}\mathbf{W}_V$, delegates causal self-attention to the compiled C++ kernel `causal_attention_forward_with_weights()`, applies two residual skip connections ($\mathbf{H} \leftarrow \mathbf{H} + \text{context}$ and $\mathbf{H} \leftarrow \mathbf{H} + \operatorname{MLP}(\mathbf{H})$), and projects to next-token probabilities via `softmax_rows(H %*% params$W_head)`.
+- **`wrangle_llm_output(vocab, ids, bigram_fit, sample_text, gpt_out)`**: Consolidates run telemetry into a compact `summary` `data.frame` (`vocab_size`, `n_tokens`, `loss_start`, `loss_end`, `loss_delta`) alongside `sample`, `losses`, `attn_weights`, `gpt_probs`, and `vocab`.
+
+### 3.5 Compiled `RcppArmadillo` Attention Kernel (`src/attention_helpers.cpp`)
+
+- **`apply_causal_mask(scores)`**: Sets all strictly upper-triangular entries ($j > i$) of a $T \times T$ score matrix to $-\infty$ so future tokens cannot leak into earlier queries.
+- **`softmax_rows_arma(scores)`**: Mirrors `softmax_rows()` in Armadillo using per-row `max()`, subtraction, `arma::exp()`, and `arma::accu()` normalization for numerical parity.
+- **`causal_attention_forward_with_weights(Q, K, V)`**: Exported via `// [[Rcpp::export]]`, computes:
+  $$\mathbf{A} = \operatorname{softmax}_{\text{row}}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}} + \mathbf{M}\right), \qquad \mathbf{C} = \mathbf{A}\mathbf{V}$$
+  and returns `list(context = C, weights = A)`.
+
+## 4. The Wrapper: How `mini_llm()` Orchestrates the Pipeline
+
+`mini_llm()` is the single exported facade that turns raw text into a reproducible diagnostic bundle without exposing internal state machines:
+
+1. **Deprecation & input guards**: Checks `list(...)` for legacy `helpers_r` / `helpers_cpp` arguments (emitting a non-fatal warning) and enforces `stopifnot(is.character(text), length(text) == 1L, nzchar(text))`.
+2. **Seeded bigram stage**: Calls `set.seed(seed)`, builds `vocab`, `ids`, and `pairs`, trains `bigram_fit` with `fit_bigram()`, and generates `sample_text` via `generate_bigram_text()`.
+3. **Decoupled GPT forward stage**: Calls `set.seed(seed + 1L)` so parameter initialization does not collide with bigram draws, allocates `gpt_params`, and runs `gpt_forward_probs()` (which crosses into `RcppArmadillo`).
+4. **Schema assembly**: Hands all artifacts to `wrangle_llm_output()` so callers always receive the same six-element list.
+
+```{r wrapper-signature, eval = FALSE}
+args(tinytx::mini_llm)
+```
+
+## 5. End-to-End Example Script
+
+```{r example-run}
+library(tinytx)
+
+corpus <- paste(
+  "to be or not to be, that is the question.",
+  "whether tis nobler in the mind to suffer.",
+  "to be or not to be."
+)
+
+res <- mini_llm(
+  text = corpus,
+  steps = 60L,
+  lr = 0.8,
+  d_model = 8L,
+  d_ff = 16L,
+  start_char = "t",
+  gen_len = 20L,
+  temperature = 0.8,
+  seed = 42L
+)
+
+res$summary
+res$sample
+```
+
+```{r diagnostics-check}
+# Verify core mathematical invariants on the returned artifacts.
+stopifnot(
+  all(is.finite(res$losses)),
+  res$summary$value[res$summary$metric == "loss_end"] <
+    res$summary$value[res$summary$metric == "loss_start"],
+  all.equal(rowSums(res$attn_weights), rep(1, nrow(res$attn_weights)), tolerance = 1e-8),
+  all(res$attn_weights[upper.tri(res$attn_weights)] == 0),
+  all.equal(rowSums(res$gpt_probs), rep(1, nrow(res$gpt_probs)), tolerance = 1e-8)
+)
+
+plot(
+  res$losses,
+  type = "l",
+  xlab = "SGD Step",
+  ylab = "Cross-Entropy Loss",
+  main = "Bigram Baseline Training Trajectory"
+)
+```

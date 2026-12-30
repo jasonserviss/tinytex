@@ -1,9 +1,14 @@
 Package: tinytx
-Title: What the Package Does (One Line, Title Case)
+Title: Pedagogical R and RcppArmadillo Mini Language Model
 Version: 0.0.0.9000
 Authors@R: 
-    person("First", "Last", , "first.last@example.com", role = c("aut", "cre"))
-Description: What the package does (one paragraph).
+    person("Jason", "Serviss", , "serviss.tyler.j@gmail.com", role = c("aut", "cre"))
+Description: Provides an inspectable, hybrid R and 'RcppArmadillo' implementation
+    of character-level language modeling and a minimal one-block GPT forward
+    pass. All R orchestration and internal helpers reside in a single file
+    ('R/mini_llm.R') alongside a compiled causal self-attention kernel
+    ('src/attention_helpers.cpp') for teaching tokenization, bigram stochastic
+    gradient descent, numerical stability, and transformer mechanics.
 License: MIT + file LICENSE
 Config/roxygen2/version: 8.1.2
 Encoding: UTF-8
@@ -16,5 +21,8 @@ LinkingTo:
     Rcpp,
     RcppArmadillo
 Suggests: 
+    knitr,
+    rmarkdown,
     testthat (>= 3.0.0)
 Config/testthat/edition: 3
+VignetteBuilder: knitr
